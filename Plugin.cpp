@@ -68,6 +68,7 @@ class Processor final : public AudioProcessor {
         const int latency = roundToInt(oversample.getLatencyInSamples());
         setLatencySamples(latency);
         dry.setSize(2, chunkSize);
+        dry2x.setSize(2, 2 * chunkSize);
         delay.setSize(2, latency);
         constexpr int rates[]{44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000};
         // Use the nearest filter table for non-standard host rates.
@@ -79,7 +80,7 @@ class Processor final : public AudioProcessor {
         pole = 1 - std::exp(-MathConstants<double>::pi * 900 / rate);
         dcPole = 1 - std::exp(-MathConstants<double>::pi * 8 / rate);
         for (int i = 0; i < 6; ++i) {
-            smooth[i].reset(i < 4 ? 2 * rate : rate, .015);
+            smooth[i].reset(i < 5 ? 2 * rate : rate, .015);
             weight[i].reset(2 * rate, .02);
         }
         active.reset(rate, .01);
@@ -112,9 +113,9 @@ class Processor final : public AudioProcessor {
     std::atomic<float> *bypass = state.getRawParameterValue("bypass");
     SmoothedValue<double> smooth[6], weight[6], active;
     std::optional<Saturation> bloom, silk;
-    dsp::Oversampling<float> oversample{2, 1, dsp::Oversampling<float>::filterHalfBandFIREquiripple, true,
+    dsp::Oversampling<float> oversample{2, 1, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true,
                                         true};
-    AudioBuffer<float> delay, dry;
+    AudioBuffer<float> delay, dry, dry2x;
     int chunkSize = 0, cursor = 0;
     double low[2]{}, dc[2]{}, pole = 0, dcPole = 0;
     float previousAmount = -1;
@@ -240,12 +241,11 @@ class Processor final : public AudioProcessor {
                     cursor = 0;
             }
             if (dryOnly) {
-                for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < 5; ++j)
                     smooth[j].skip(2 * n);
                 for (auto &blend : weight)
                     blend.skip(2 * n);
                 if (bypassed) {
-                    smooth[4].skip(n);
                     smooth[5].skip(n);
                     for (int ch = 0; ch < channels; ++ch) {
                         buffer.copyFrom(ch, start, dry, ch, 0, n);
@@ -254,15 +254,31 @@ class Processor final : public AudioProcessor {
                     continue;
                 }
             } else {
-                colour(oversample.processSamplesUp(part).getSubsetChannelBlock(0, (size_t)channels));
+                auto up = oversample.processSamplesUp(part).getSubsetChannelBlock(0, (size_t)channels);
+                const bool blendDry = smooth[4].getCurrentValue() < 1 || smooth[4].isSmoothing();
+                if (blendDry)
+                    for (int ch = 0; ch < channels; ++ch)
+                        dry2x.copyFrom(ch, 0, up.getChannelPointer((size_t)ch), 2 * n);
+                colour(up);
+                if (blendDry) {
+                    // Blend inside 2x so dry and wet share the minimum-phase IIR oversampler without comb filtering.
+                    for (int i = 0; i < 2 * n; ++i) {
+                        double mix = smooth[4].getNextValue();
+                        for (int ch = 0; ch < channels; ++ch) {
+                            double d = dry2x.getSample(ch, i);
+                            up.setSample(ch, i, (float)(d + mix * (up.getSample(ch, i) - d)));
+                        }
+                    }
+                } else {
+                    smooth[4].skip(2 * n);
+                }
                 oversample.processSamplesDown(part);
             }
             for (int i = 0; i < n; ++i) {
-                double mix = smooth[4].getNextValue(), gain = smooth[5].getNextValue(),
-                       on = active.getNextValue();
+                double gain = smooth[5].getNextValue(), on = active.getNextValue();
                 for (int ch = 0; ch < channels; ++ch) {
                     double d = dry.getSample(ch, i);
-                    double y = gain * (d + mix * (part.getSample(ch, i) - d));
+                    double y = gain * (dryOnly ? d : (double)part.getSample(ch, i));
                     float result = (float)(d + on * (y - d));
                     part.setSample(ch, i, result);
                     out = jmax(out, std::abs(result));

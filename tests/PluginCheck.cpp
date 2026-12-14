@@ -138,6 +138,26 @@ int main(int argc, char **argv) {
         if (!checkTransition(5))
             return 10;
         set(6, 24.f / 36);
+        // Verify 50/50 parallel Mix stays phase-coherent near Nyquist (18 kHz at 44.1 kHz).
+        p->setPlayConfigDetails(count, count, 44100, 128);
+        p->prepareToPlay(44100, 128);
+        set(0, 2.f / 5.f); // Tape
+        set(1, 12.f / 42.f); // Drive 0 dB
+        set(2, 0.f); // Amount 0%
+        set(5, .5f); // Mix 50%
+        p->reset();
+        AudioBuffer<float> hf(count, 2048);
+        for (int ch = 0; ch < count; ++ch)
+            for (int i = 0; i < 2048; ++i)
+                hf.setSample(ch, i, .5f * std::sin(2.f * MathConstants<float>::pi * 18000.f * i / 44100.f));
+        float inRms = hf.getRMSLevel(0, 1024, 1024);
+        p->processBlock(hf, midi);
+        if (std::abs(hf.getRMSLevel(0, 1024, 1024) / inRms - 1.f) > .02f)
+            return 11;
+        set(0, 1.f);
+        set(1, .7f);
+        set(2, .65f);
+        set(5, 1.f);
         target->releaseResources();
         p->releaseResources();
     }
