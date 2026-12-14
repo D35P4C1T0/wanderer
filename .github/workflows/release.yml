@@ -1,0 +1,128 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macos-universal
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15
+          - os: ubuntu-24.04
+            label: linux-x86_64
+            cmake_args: ""
+          - os: windows-2022
+            label: windows-x86_64
+            cmake_args: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libfreetype6-dev \
+            libfontconfig1-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            libxkbcommon-dev \
+            xvfb \
+            lilv-utils
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DWANDERER_TESTS=ON ${{ matrix.cmake_args }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            xvfb-run -a ctest --test-dir build --output-on-failure
+            LV2_PATH="$PWD/build/Wanderer_artefacts/Release/LV2" \
+              lv2info "https://wanderer.audio/plugins/saturation"
+          else
+            ctest --test-dir build -C Release --output-on-failure
+          fi
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            lipo "build/Wanderer_artefacts/Release/VST3/Wanderer Saturation.vst3/Contents/MacOS/Wanderer Saturation" -verify_arch arm64 x86_64
+            lipo "build/Wanderer_artefacts/Release/AU/Wanderer Saturation.component/Contents/MacOS/Wanderer Saturation" -verify_arch arm64 x86_64
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf package dist
+          mkdir -p package dist
+          cp -R "build/Wanderer_artefacts/Release/VST3/Wanderer Saturation.vst3" package/
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            cp -R "build/Wanderer_artefacts/Release/AU/Wanderer Saturation.component" package/
+          elif [[ "${{ runner.os }}" == "Linux" ]]; then
+            cp -R "build/Wanderer_artefacts/Release/LV2/Wanderer Saturation.lv2" package/
+          fi
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            cmake -E chdir package cmake -E tar cf "../dist/Wanderer-Saturation-${{ matrix.label }}.zip" --format=zip -- "Wanderer Saturation.vst3"
+          else
+            (cd package && zip -rq "../dist/Wanderer-Saturation-${{ matrix.label }}.zip" *)
+          fi
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: wanderer-${{ matrix.label }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wanderer-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum *.zip > SHA256SUMS.txt)
+          gh release create "$TAG" release-assets/*.zip release-assets/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "Wanderer Saturation $TAG" \
+            --generate-notes
