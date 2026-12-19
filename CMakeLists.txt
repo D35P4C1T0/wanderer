@@ -29,11 +29,6 @@ juce_add_plugin(Wanderer
     VST3_AUTO_MANIFEST ${auto_manifest}
     VST3_CATEGORIES Fx Distortion)
 target_sources(Wanderer PRIVATE Plugin.cpp)
-if(MSVC)
-    set_source_files_properties(Plugin.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
-else()
-    set_source_files_properties(Plugin.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-endif()
 target_compile_definitions(Wanderer PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(Wanderer PRIVATE juce::juce_audio_processors juce::juce_dsp
